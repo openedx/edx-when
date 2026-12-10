@@ -5,6 +5,7 @@ API for retrieving and setting dates.
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from uuid import uuid4
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -173,6 +174,27 @@ def _resolve_policy_dates(
     return dates, policies
 
 
+def _user_dates_version_cache_key(course_id, user_id):
+    return f'edx-when.user_dates_version:{course_id}:{user_id}'
+
+
+def _get_user_dates_version(course_id, user_id):
+    """
+    Return the token that changes whenever the user's date overrides in the course change.
+    """
+    cache_key = _user_dates_version_cache_key(course_id, user_id)
+    cached_response = TieredCache.get_cached_response(cache_key)
+    if cached_response.is_found:
+        return cached_response.value
+    return _reset_user_dates_version(course_id, user_id)
+
+
+def _reset_user_dates_version(course_id, user_id):
+    version = uuid4().hex
+    TieredCache.set_all_tiers(_user_dates_version_cache_key(course_id, user_id), version)
+    return version
+
+
 def _processed_results_cache_key(
         course_id, user_id, schedule, allow_relative_dates,
         subsection_and_higher_only, published_version
@@ -182,7 +204,7 @@ def _processed_results_cache_key(
     """
     cache_key = 'course_dates.%s' % course_id
     if user_id:
-        cache_key += '.%s' % user_id
+        cache_key += '.%s.%s' % (user_id, _get_user_dates_version(course_id, user_id))
     if schedule:
         cache_key += '.schedule-%s' % schedule.start_date
     if allow_relative_dates:
@@ -495,6 +517,7 @@ def set_date_for_block(
             except ValidationError as error:
                 raise InvalidDateError(userd.actual_date) from error
             userd.save()
+            transaction.on_commit(lambda: _reset_user_dates_version(course_id, user.id))
             log.info('Saved override for user=%d loc=%s date=%s', userd.user_id, userd.location, userd.actual_date)
         else:
             if date_or_timedelta not in (existing_date.policy.abs_date, existing_date.policy.rel_date):
