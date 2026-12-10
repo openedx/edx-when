@@ -347,6 +347,27 @@ class ApiTests(TestCase):
             user_initial_date = initial_date
         assert retrieved[block_id, 'due'] == user_initial_date
 
+    def test_user_override_refreshes_cached_dates(self):
+        """A grant or revoke is visible on the next read without clearing the Django cache."""
+        items = make_items()
+        block_id = items[0][0]
+        course_key = block_id.course_key
+        api.set_dates_for_course(course_key, items)
+
+        def get_due():
+            RequestCache.clear_all_namespaces()
+            return api.get_dates_for_course(
+                course_key, user=self.user, subsection_and_higher_only=True, published_version=self.course_version
+            )[block_id, 'due']
+
+        assert get_due() == datetime(2019, 3, 22)
+        with self.captureOnCommitCallbacks(execute=True):
+            api.set_date_for_block(course_key, block_id, 'due', datetime(2019, 4, 10), user=self.user)
+        assert get_due() == datetime(2019, 4, 10)
+        with self.captureOnCommitCallbacks(execute=True):
+            api.set_date_for_block(course_key, block_id, 'due', None, user=self.user)
+        assert get_due() == datetime(2019, 3, 22)
+
     def test_get_date_for_block(self):
         items = make_items()
         course_id = items[0][0].course_key
