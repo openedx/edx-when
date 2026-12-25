@@ -2,6 +2,7 @@
 
 import logging
 
+from edx_django_utils.cache import RequestCache
 from edx_django_utils.db.read_replica import read_queries_only
 from xblock.field_data import FieldData
 
@@ -13,6 +14,9 @@ try:
 except ImportError:
     INHERITABLE_FIELDS = {'due', 'start', 'end'}
 
+# The inheritable fields that edx-when can have dates for. Looking for any other field on a block's ancestors never
+# finds anything, and it's slow, because XBlock fields ask for their defaults often.
+INHERITABLE_DATE_FIELDS = INHERITABLE_FIELDS.intersection(api.FIELDS_TO_EXTRACT)
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +31,25 @@ def _lineage(block):
     while parent:
         yield parent
         parent = parent.get_parent()
+
+
+def _key_by_string(dates):
+    """
+    Return the given dates from get_dates_for_course(), with string locations instead of usage keys in the dict's keys.
+
+    A DateLookupFieldData is made for every block that a user loads, usually with the same cached dates each time. So
+    this keeps its latest result for the rest of the request, and returns it if it's given the same dict again.
+    """
+    cache = RequestCache(__name__)
+    cached_response = cache.get_cached_response('dates_by_string')
+    if cached_response.is_found:
+        cached_dates, dates_by_string = cached_response.value
+        if cached_dates is dates:
+            return dates_by_string
+
+    dates_by_string = {(str(location), field): date for (location, field), date in dates.items()}
+    cache.set('dates_by_string', (dates, dates_by_string))
+    return dates_by_string
 
 
 class DateLookupFieldData(FieldData):
@@ -55,11 +78,9 @@ class DateLookupFieldData(FieldData):
         Load the dates from the database.
         """
         with read_queries_only():
-            dates = {}
-            for (location, field), date in api.get_dates_for_course(course_id, user, use_cached=use_cached).items():
-                dates[str(location), field] = date
+            dates = api.get_dates_for_course(course_id, user, use_cached=use_cached)
 
-        self._course_dates = dates
+        self._course_dates = _key_by_string(dates)
 
     def has(self, block, name):
         """
@@ -67,7 +88,7 @@ class DateLookupFieldData(FieldData):
         """
         val = self._get(block, name)
         if val is NOT_FOUND:
-            if name in INHERITABLE_FIELDS:
+            if name in INHERITABLE_DATE_FIELDS:
                 for ancestor in _lineage(block):
                     if self._get(ancestor, name) is not NOT_FOUND:
                         return False
@@ -101,7 +122,7 @@ class DateLookupFieldData(FieldData):
         """
         Return the default for the field.
         """
-        if name in INHERITABLE_FIELDS:
+        if name in INHERITABLE_DATE_FIELDS:
             for ancestor in _lineage(block):
                 value = self._get(ancestor, name)
                 if value is not NOT_FOUND:
