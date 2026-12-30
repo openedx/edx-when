@@ -8,6 +8,7 @@ from unittest.mock import Mock, call, patch
 
 import ddt
 from django.contrib import auth
+from django.db import DatabaseError
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 from edx_django_utils.cache.utils import RequestCache, TieredCache
@@ -1790,3 +1791,316 @@ class TestOverrideDeduplication(TestCase):
             (other_user.username, 'unknown', other_user.email, self.block_key, self.newer_date)
         ]
         assert not list(api.get_overrides_for_user(self.course_id, self.user))
+
+
+class TestSyncUserDates(TestCase):
+    """
+    Tests for sync_user_dates and delete_user_dates.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.course_id = CourseKey.from_string('course-v1:testX+tt106+2019')
+        self.course_block = self.course_id.make_usage_key('course', 'course')
+        self.user = User.objects.create(username='sync-tester', email='sync@test.com')
+        self.other_user = User.objects.create(username='other-tester', email='other@test.com')
+        self.policy = models.DatePolicy.objects.create(abs_date=datetime(2019, 3, 22))
+
+        self.course_start = self._content_date(self.course_block, 'start')
+        self.course_end = self._content_date(self.course_block, 'end')
+        self.homework = make_block_id(self.course_id)
+        self.homework_due = self._content_date(self.homework, 'due')
+        self.exam = make_block_id(self.course_id)
+        self.exam_due = self._content_date(self.exam, 'due')
+        self.homework_component = make_block_id(self.course_id, block_type='problem')
+        self.addCleanup(RequestCache.clear_all_namespaces)
+        self.addCleanup(TieredCache.dangerous_clear_all_tiers)
+
+    def _content_date(self, location, field, active=True):
+        """Create a ContentDate of the test course."""
+        return models.ContentDate.objects.create(
+            course_id=self.course_id,
+            location=location,
+            field=field,
+            active=active,
+            policy=self.policy,
+            block_type=location.block_type,
+        )
+
+    def _user_dates(self, user=None):
+        """Return {content_date_id: UserDate} for the user in the test course."""
+        return {
+            user_date.content_date_id: user_date
+            for user_date in models.UserDate.objects.filter(user=user or self.user)
+        }
+
+    def test_creates_metadata_rows(self):
+        """
+        Test that course dates and visible assignments get metadata-only rows.
+        """
+        created = api.sync_user_dates(self.course_id, self.user.id, [
+            api.UserAssignment(self.homework, str(self.homework_component)),
+            api.UserAssignment(self.exam, is_content_gated=True),
+            api.UserAssignment(make_block_id(self.course_id)),
+        ])
+
+        user_dates = self._user_dates()
+        assert created == (4, 0, 0)
+        assert set(user_dates) == {
+            self.course_start.id, self.course_end.id, self.homework_due.id, self.exam_due.id
+        }
+        assert user_dates[self.course_start.id].first_component_block_id == self.course_block
+        assert user_dates[self.homework_due.id].first_component_block_id == self.homework_component
+        assert user_dates[self.exam_due.id].first_component_block_id is None
+        assert user_dates[self.exam_due.id].is_content_gated
+        assert not user_dates[self.exam_due.id].learner_has_access
+        for user_date in user_dates.values():
+            assert (user_date.abs_date, user_date.rel_date, user_date.actor) == (None, None, None)
+        assert not models.UserDate.objects.filter(user=self.other_user).exists()
+
+    def test_skips_start_dates_of_other_blocks(self):
+        """
+        Test that a start date gets a row only when it is the start of the course itself.
+        """
+        chapter_start = self._content_date(make_block_id(self.course_id, block_type='chapter'), 'start')
+
+        api.sync_user_dates(self.course_id, self.user.id, [])
+
+        assert chapter_start.id not in self._user_dates()
+
+    def test_skips_inactive_content_dates(self):
+        """
+        Test that inactive ContentDates get no row.
+        """
+        self.exam_due.active = False
+        self.exam_due.save()
+
+        api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.exam)])
+
+        assert self.exam_due.id not in self._user_dates()
+
+    def test_sync_is_idempotent(self):
+        """
+        Test that syncing an unchanged state writes nothing.
+        """
+        assignments = [api.UserAssignment(self.homework, self.homework_component)]
+        api.sync_user_dates(self.course_id, self.user.id, assignments)
+
+        assert api.sync_user_dates(self.course_id, self.user.id, assignments) == (0, 0, 0)
+
+    def test_updates_metadata_and_keeps_override_dates(self):
+        """
+        Test that metadata is updated on every row, including overrides, without touching dates.
+        """
+        api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.homework)])
+        override = models.UserDate.objects.create(
+            user=self.user, content_date=self.exam_due, abs_date=datetime(2019, 4, 1), actor=self.other_user,
+        )
+        modified = override.modified
+
+        result = api.sync_user_dates(self.course_id, self.user.id, [
+            api.UserAssignment(self.homework, self.homework_component, is_content_gated=True),
+            api.UserAssignment(self.exam, self.homework_component),
+        ])
+
+        override.refresh_from_db()
+        homework = self._user_dates()[self.homework_due.id]
+        assert result == (0, 2, 0)
+        assert models.UserDate.objects.filter(user=self.user, content_date=self.exam_due).count() == 1
+        assert override.first_component_block_id == self.homework_component
+        assert override.abs_date == datetime(2019, 4, 1)
+        assert override.modified == modified
+        assert homework.first_component_block_id == self.homework_component
+        assert homework.is_content_gated
+
+    def test_deletes_stale_metadata_rows_and_keeps_overrides(self):
+        """
+        Test that rows for assignments the learner lost are deleted unless they hold an override.
+        """
+        api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.homework)])
+        extension = models.UserDate.objects.create(
+            user=self.user, content_date=self.exam_due, abs_date=datetime(2019, 4, 1), actor=self.other_user,
+        )
+        reset = models.UserDate.objects.create(user=self.user, content_date=self.exam_due, actor=self.other_user)
+
+        result = api.sync_user_dates(self.course_id, self.user.id, [])
+
+        remaining = set(models.UserDate.objects.filter(user=self.user).values_list('id', flat=True))
+        assert result == (0, 0, 1)
+        assert remaining == {
+            self._user_dates()[self.course_start.id].id,
+            self._user_dates()[self.course_end.id].id,
+            extension.id,
+            reset.id,
+        }
+
+    def test_accepts_string_course_key(self):
+        """
+        Test that the course key may be passed as a string.
+        """
+        api.sync_user_dates(str(self.course_id), self.user.id, [api.UserAssignment(self.homework)])
+
+        assert self.homework_due.id in self._user_dates()
+
+    def test_delete_user_dates_keeps_overrides(self):
+        """
+        Test that only the learner's metadata-only rows in the course are deleted.
+        """
+        api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.homework)])
+        api.sync_user_dates(self.course_id, self.other_user.id, [api.UserAssignment(self.homework)])
+        extension = models.UserDate.objects.create(
+            user=self.user, content_date=self.exam_due, abs_date=datetime(2019, 4, 1), actor=self.other_user,
+        )
+
+        deleted = api.delete_user_dates(str(self.course_id), self.user.id)
+
+        assert deleted == 3
+        assert list(models.UserDate.objects.filter(user=self.user)) == [extension]
+        assert models.UserDate.objects.filter(user=self.other_user).count() == 3
+
+    def test_metadata_rows_are_not_overrides(self):
+        """
+        Test that metadata-only rows are neither listed as overrides nor change the learner's dates.
+        """
+        api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.homework)])
+
+        assert not api.get_overrides_for_course(self.course_id)
+        assert not api.get_overrides_for_block(self.course_id, self.homework)
+        assert not list(api.get_overrides_for_user(self.course_id, self.user))
+        assert api.get_user_dates(self.course_id, self.user.id)[(self.homework, 'due')] == datetime(2019, 3, 22)
+        assert api.get_dates_for_course(
+            self.course_id, user=self.user, use_cached=False
+        )[(self.homework, 'due')] == datetime(2019, 3, 22)
+
+    def test_override_wins_over_metadata_row(self):
+        """
+        Test that an override created after the metadata row is still returned as the learner's date.
+        """
+        api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.homework)])
+        api.set_date_for_block(
+            self.course_id, self.homework, 'due', datetime(2019, 4, 1), user=self.user, actor=self.other_user
+        )
+
+        assert api.get_user_dates(self.course_id, self.user.id)[(self.homework, 'due')] == datetime(2019, 4, 1)
+        assert api.get_overrides_for_course(self.course_id) == [
+            (self.user.username, 'unknown', self.user.email, self.homework, datetime(2019, 4, 1))
+        ]
+
+    def test_override_saved_before_metadata_row_wins(self):
+        """
+        Test that an override keeps its priority when it was made just before the metadata-only row,
+        i.e. when it is saved while the sync is running.
+        """
+        api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.homework)])
+        override = models.UserDate.objects.create(
+            user=self.user, content_date=self.homework_due, abs_date=datetime(2019, 4, 1), actor=self.other_user,
+        )
+        metadata_row = models.UserDate.objects.exclude(id=override.id).get(content_date=self.homework_due)
+        models.UserDate.objects.filter(id=override.id).update(modified=metadata_row.created - timedelta(seconds=1))
+
+        assert api.get_user_dates(self.course_id, self.user.id)[(self.homework, 'due')] == datetime(2019, 4, 1)
+        assert api.get_dates_for_course(
+            self.course_id, user=self.user, use_cached=False
+        )[(self.homework, 'due')] == datetime(2019, 4, 1)
+        assert len(api.get_overrides_for_course(self.course_id)) == 1
+
+    def test_metadata_rows_keep_relative_date_capped(self):
+        """
+        Test that a metadata-only row leaves a relative due date capped at the course end.
+        """
+        self.homework_due.policy = models.DatePolicy.objects.create(rel_date=timedelta(days=100))
+        self.homework_due.save()
+        enrollment = DummyEnrollment.objects.create(
+            user=self.user, course=DummyCourse.objects.create(id=self.course_id)
+        )
+        DummySchedule.objects.create(
+            enrollment=enrollment, start_date=datetime(2019, 1, 1), created=datetime(2018, 1, 1)
+        )
+        api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.homework)])
+
+        with patch('edx_when.utils.Schedule', DummySchedule), \
+                patch('edx_when.api._are_relative_dates_enabled', return_value=True):
+            dates = api.get_dates_for_course(self.course_id, user=self.user, use_cached=False)
+            user_dates = api.get_user_dates(self.course_id, self.user.id)
+
+        # start (2019-01-01) + 100d = 2019-04-11, capped to the course end 2019-03-22.
+        assert dates[(self.homework, 'due')] == datetime(2019, 3, 22)
+        assert user_dates[(self.homework, 'due')] == datetime(2019, 3, 22)
+
+    def test_override_applies_again_after_reenrollment(self):
+        """
+        Test that an override survives unenrollment and has priority after the learner enrolls again.
+        """
+        assignments = [api.UserAssignment(self.homework)]
+        api.sync_user_dates(self.course_id, self.user.id, assignments)
+        api.set_date_for_block(self.course_id, self.homework, 'due', datetime(2019, 4, 1), user=self.user)
+
+        api.delete_user_dates(self.course_id, self.user.id)
+        api.sync_user_dates(self.course_id, self.user.id, assignments)
+
+        assert api.get_user_dates(self.course_id, self.user.id)[(self.homework, 'due')] == datetime(2019, 4, 1)
+
+    def test_query_count_does_not_depend_on_assignments(self):
+        """
+        Test that the number of queries is the same for one assignment and for many.
+        """
+        assignments = [api.UserAssignment(self.homework)]
+        for _ in range(20):
+            block_key = make_block_id(self.course_id)
+            self._content_date(block_key, 'due')
+            assignments.append(api.UserAssignment(block_key))
+
+        # ContentDates, UserDates, bulk insert and the savepoint
+        with self.assertNumQueries(5):
+            api.sync_user_dates(self.course_id, self.other_user.id, assignments[:1])
+        with self.assertNumQueries(5):
+            api.sync_user_dates(self.course_id, self.user.id, assignments)
+        # Nothing to write: ContentDates, UserDates and the savepoint
+        with self.assertNumQueries(4):
+            api.sync_user_dates(self.course_id, self.user.id, assignments)
+
+    def test_deletes_duplicate_metadata_rows(self):
+        """
+        Test that duplicate metadata-only rows left by parallel syncs are deleted by the next sync.
+        """
+        with patch('edx_when.api._user_dates_by_content_date', return_value={}):
+            for _ in range(2):
+                api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.homework)])
+        homework_rows = models.UserDate.objects.filter(user=self.user, content_date=self.homework_due)
+        first_id, _ = homework_rows.order_by('id').values_list('id', flat=True)
+
+        result = api.sync_user_dates(self.course_id, self.user.id, [
+            api.UserAssignment(self.homework, self.homework_component)
+        ])
+
+        # The course start, the course end and the homework had one duplicate each.
+        assert result == (0, 1, 3)
+        assert homework_rows.get().id == first_id
+        assert homework_rows.get().first_component_block_id == self.homework_component
+
+    def test_rolls_back_on_error(self):
+        """
+        Test that no row is created when a later write of the same sync fails.
+        """
+        with patch.object(models.UserDate.objects, 'bulk_update', side_effect=DatabaseError):
+            with self.assertRaises(DatabaseError):
+                api.sync_user_dates(self.course_id, self.user.id, [api.UserAssignment(self.homework)])
+
+        assert not models.UserDate.objects.exists()
+
+
+class TestUserAssignmentValidation(SimpleTestCase):
+    """
+    Tests for the UserAssignment dataclass __post_init__ validation.
+    """
+
+    def test_normalizes_first_component(self):
+        block_key = make_block_id()
+        first_component = make_block_id(block_type='problem')
+
+        assert api.UserAssignment(block_key, str(first_component)).first_component_block_id == first_component
+        assert api.UserAssignment(block_key, '').first_component_block_id is None
+
+    def test_invalid_block_key_raises(self):
+        with self.assertRaises(TypeError):
+            api.UserAssignment('block-v1:testX+tt101+2019+type@sequential+block@1')

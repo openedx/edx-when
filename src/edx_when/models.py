@@ -125,6 +125,10 @@ class UserDate(TimeStampedModel):
     """
     Stores a user-specific date override for a given ContentDate.
 
+    A row without ``abs_date`` and ``rel_date`` is not an override: the ContentDate policy applies.
+    Such a row is written when an override is removed, or to store only the metadata of the date for
+    the user (``first_component_block_id``, ``is_content_gated``).
+
     .. no_pii:
     """
 

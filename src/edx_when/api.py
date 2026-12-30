@@ -3,9 +3,11 @@ API for retrieving and setting dates.
 """
 
 import logging
+from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import DateTimeField, Exists, ExpressionWrapper, F, ObjectDoesNotExist, OuterRef, Prefetch, Q
@@ -25,6 +27,7 @@ except ImportError:
 log = logging.getLogger(__name__)
 
 FIELDS_TO_EXTRACT = ('due', 'start', 'end')
+DB_BULK_BATCH_SIZE = 500
 
 
 def _content_dates_cache_key(course_key, query_dict, subsection_and_higher_only, published_version):
@@ -777,6 +780,169 @@ def get_locations_with_due_dates(course_key):
         models.ContentDate.objects.filter(course_id=course_key, field='due', active=True)
         .values_list('location', flat=True)
     )
+
+
+@dataclass
+class UserAssignment:
+    """
+    Represents an assignment as seen by one learner: where it starts for them and whether it is gated.
+    """
+
+    block_key: UsageKey
+    first_component_block_id: UsageKey | str | None = None
+    is_content_gated: bool = False
+
+    def __post_init__(self):
+        """
+        Validate the assignment and normalize the first component key.
+        """
+        if not isinstance(self.block_key, UsageKey):
+            raise TypeError("block_key must be a UsageKey object")
+        self.first_component_block_id = (
+            _ensure_key(UsageKey, self.first_component_block_id) if self.first_component_block_id else None
+        )
+
+
+def sync_user_dates(course_key, user_id, assignments: list[UserAssignment]):
+    """
+    Make a learner's UserDate rows in a course match the assignments they can see.
+
+    The learner gets a UserDate for each active ``start`` and ``end`` ContentDate of the course
+    block and for the active ``due`` ContentDate of each given assignment:
+
+    - if they have no row for that date, a metadata-only row (no date, no actor) is created;
+    - if they have rows, including overrides, only ``first_component_block_id`` and
+      ``is_content_gated`` are updated on them;
+    - metadata-only rows of any other date in the course are deleted. Rows of a date that was
+      ever overridden for the learner are kept.
+
+    Dates are never written, changed or removed here: a metadata-only row resolves to the
+    ContentDate policy, and overrides made with ``set_date_for_block`` keep their priority.
+
+    The number of queries does not depend on the number of assignments. All writes are performed
+    inside a single database transaction. Parallel syncs for the same learner may create duplicate
+    metadata-only rows; they do not affect the learner's dates and the next sync deletes them.
+
+    Arguments:
+        course_key: either a CourseKey or string representation of same
+        user_id: ID of the learner
+        assignments: complete list of UserAssignment instances for the assignments the learner
+            can see in the course; an assignment missing from it is treated as no longer visible.
+            Assignments without an active ``due`` ContentDate are skipped.
+
+    Returns:
+        tuple ``(created, updated, deleted)`` with the number of affected UserDate rows
+    """
+    course_key = _ensure_key(CourseKey, course_key)
+    metadata = _user_dates_metadata(course_key, assignments)
+
+    # The row modified last decides the learner's date. Metadata-only rows are always the oldest ones, so they
+    # can't take the place of an override that is being saved at the same time.
+    oldest = datetime(1970, 1, 1, tzinfo=timezone.utc if settings.USE_TZ else None)
+
+    to_create, to_update, to_delete = [], [], []
+    with transaction.atomic():
+        existing = _user_dates_by_content_date(course_key, user_id)
+
+        for content_date_id, fields in metadata.items():
+            user_dates = existing.pop(content_date_id, None)
+            if not user_dates:
+                to_create.append(models.UserDate(
+                    user_id=user_id, content_date_id=content_date_id, modified=oldest, **fields
+                ))
+                continue
+            duplicate_ids = _metadata_only_ids([user_dates])[1:]
+            to_delete.extend(duplicate_ids)
+            for user_date in user_dates[:len(user_dates) - len(duplicate_ids)]:
+                if any(getattr(user_date, name) != value for name, value in fields.items()):
+                    for name, value in fields.items():
+                        setattr(user_date, name, value)
+                    to_update.append(user_date)
+        to_delete.extend(_metadata_only_ids(existing.values()))
+
+        models.UserDate.objects.bulk_create(to_create, batch_size=DB_BULK_BATCH_SIZE)
+        # bulk_update leaves ``modified`` untouched, so the latest override stays the latest.
+        models.UserDate.objects.bulk_update(
+            to_update, fields=('first_component_block_id', 'is_content_gated'), batch_size=DB_BULK_BATCH_SIZE
+        )
+        models.UserDate.objects.filter(id__in=to_delete).delete()
+
+    log.debug(
+        "Synced user dates for user_id=%s in %s: %d created, %d updated, %d deleted",
+        user_id, course_key, len(to_create), len(to_update), len(to_delete),
+    )
+    return len(to_create), len(to_update), len(to_delete)
+
+
+def delete_user_dates(course_key, user_id):
+    """
+    Delete a learner's metadata-only UserDate rows in a course, e.g. when they unenroll.
+
+    Rows of dates the learner has an override for are kept, so the override still applies
+    if the learner enrolls again.
+
+    Arguments:
+        course_key: either a CourseKey or string representation of same
+        user_id: ID of the learner
+
+    Returns:
+        number of deleted UserDate rows
+    """
+    course_key = _ensure_key(CourseKey, course_key)
+    to_delete = _metadata_only_ids(_user_dates_by_content_date(course_key, user_id).values())
+    deleted, _ = models.UserDate.objects.filter(id__in=to_delete).delete()
+    return deleted
+
+
+def _user_dates_metadata(course_key, assignments):
+    """
+    Return ``{content_date_id: UserDate fields}`` for the dates a learner should have in the course.
+    """
+    metadata = {}
+    due_date_ids = {}
+    for content_date in models.ContentDate.objects.filter(course_id=course_key, active=True):
+        if content_date.field == 'due':
+            due_date_ids[content_date.location] = content_date.id
+        elif content_date.field in ('start', 'end') and content_date.location.block_type == 'course':
+            metadata[content_date.id] = {
+                'first_component_block_id': content_date.location,
+                'is_content_gated': False,
+            }
+
+    for assignment in assignments:
+        if assignment.block_key in due_date_ids:
+            metadata[due_date_ids[assignment.block_key]] = {
+                'first_component_block_id': assignment.first_component_block_id,
+                'is_content_gated': assignment.is_content_gated,
+            }
+    return metadata
+
+
+def _user_dates_by_content_date(course_key, user_id):
+    """
+    Return the learner's UserDate rows in the course grouped by ContentDate ID, oldest rows first.
+    """
+    user_dates = defaultdict(list)
+    for user_date in models.UserDate.objects.filter(
+        user_id=user_id, content_date__course_id=course_key
+    ).order_by('id'):
+        user_dates[user_date.content_date_id].append(user_date)
+    return user_dates
+
+
+def _metadata_only_ids(user_date_groups):
+    """
+    Return IDs of the rows in groups (one group per ContentDate) that hold no override at all.
+
+    A group with an override, or with a removed override (no date, but an actor), is kept
+    whole: deleting part of it could bring an older override back.
+    """
+    return [
+        user_date.id
+        for user_dates in user_date_groups
+        if not any(_has_date(user_date) or user_date.actor_id for user_date in user_dates)
+        for user_date in user_dates
+    ]
 
 
 class BaseWhenException(Exception):
