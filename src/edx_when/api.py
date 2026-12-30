@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import DateTimeField, ExpressionWrapper, F, ObjectDoesNotExist, Prefetch, Q
+from django.db.models import DateTimeField, Exists, ExpressionWrapper, F, ObjectDoesNotExist, OuterRef, Prefetch, Q
 from edx_django_utils.cache.utils import TieredCache
 from opaque_keys import InvalidKeyError
 from opaque_keys.edx.keys import CourseKey, UsageKey
@@ -173,6 +173,25 @@ def _resolve_policy_dates(
     return dates, policies
 
 
+def _has_date(user_date):
+    """
+    Return whether the UserDate overrides the date. Without a date of its own, the policy date applies.
+    """
+    return user_date.abs_date is not None or user_date.rel_date is not None
+
+
+def _only_overridden(user_dates):
+    """
+    Limit a UserDate queryset to the dates that have been overridden for the user at least once.
+
+    All rows of such a date are kept, because a later row without a date removes the override.
+    """
+    overrides = models.UserDate.objects.filter(
+        user_id=OuterRef('user_id'), content_date_id=OuterRef('content_date_id')
+    ).exclude(abs_date__isnull=True, rel_date__isnull=True)
+    return user_dates.filter(Exists(overrides))
+
+
 def _processed_results_cache_key(
         course_id, user_id, schedule, allow_relative_dates,
         subsection_and_higher_only, published_version
@@ -284,13 +303,18 @@ def get_dates_for_course(
     )
 
     if user_id:
-        for userdate in models.UserDate.objects.filter(
+        user_dates = models.UserDate.objects.filter(
             user_id=user_id,
             content_date__course_id=course_id,
             content_date__active=True,
         ).select_related(
             'content_date', 'content_date__policy'
-        ).order_by('modified'):
+        ).order_by('modified')
+        latest_user_dates = {userdate.content_date_id: userdate for userdate in user_dates}
+        for userdate in latest_user_dates.values():
+            if not _has_date(userdate):
+                # Keep the policy date resolved above: it respects the course end and the cutoff.
+                continue
             try:
                 dates[policies[userdate.content_date_id]] = userdate.actual_date
             except (ValueError, ObjectDoesNotExist, KeyError):
@@ -325,7 +349,7 @@ def get_date_for_block(course_id, block_id, name='due', user=None, published_ver
 
 def get_overrides_for_block(course_id, block_id):
     """
-    Return list of date overrides for a block.
+    Return list of date overrides for a block. Removed overrides are not listed.
 
     Arguments:
         course_id: either a CourseKey or string representation of same
@@ -337,11 +361,11 @@ def get_overrides_for_block(course_id, block_id):
     course_id = _ensure_key(CourseKey, course_id)
     block_id = _ensure_key(UsageKey, block_id)
 
-    query = models.UserDate.objects.filter(
+    query = _only_overridden(models.UserDate.objects.filter(
         content_date__course_id=course_id,
         content_date__location=block_id,
         content_date__active=True,
-    ).order_by('-modified')
+    )).order_by('-modified')
     dates = []
     users = set()
     for udate in query:
@@ -349,6 +373,8 @@ def get_overrides_for_block(course_id, block_id):
             continue
 
         users.add(udate.user_id)
+        if not _has_date(udate):
+            continue
         username = udate.user.username
         try:
             full_name = udate.user.profile.name
@@ -363,7 +389,7 @@ def get_overrides_for_block(course_id, block_id):
 
 def get_overrides_for_user(course_id, user):
     """
-    Return all user date overrides for a particular course.
+    Return all user date overrides for a particular course. Removed overrides are not listed.
 
     Arguments:
         course_id: either a CourseKey or string representation of same
@@ -374,23 +400,25 @@ def get_overrides_for_user(course_id, user):
     """
     course_id = _ensure_key(CourseKey, course_id)
 
-    query = models.UserDate.objects.filter(
+    query = _only_overridden(models.UserDate.objects.filter(
         content_date__course_id=course_id,
         user=user,
         content_date__active=True,
-    ).order_by('-modified')
+    )).order_by('-modified')
     blocks = set()
     for udate in query:
         if udate.content_date.location in blocks:
             continue
 
         blocks.add(udate.content_date.location)
+        if not _has_date(udate):
+            continue
         yield {'location': udate.content_date.location, 'actual_date': udate.actual_date}
 
 
 def get_overrides_for_course(course_id):
     """
-    Return all date overrides for a particular course.
+    Return all date overrides for a particular course. Removed overrides are not listed.
 
     Arguments:
         course_id: either a CourseKey or string representation of same
@@ -400,10 +428,10 @@ def get_overrides_for_course(course_id):
     """
     course_id = _ensure_key(CourseKey, course_id)
 
-    query = models.UserDate.objects.filter(
+    query = _only_overridden(models.UserDate.objects.filter(
         content_date__course_id=course_id,
         content_date__active=True,
-    ).order_by('-modified')
+    )).order_by('-modified')
 
     dates = []
     seen = set()
@@ -415,6 +443,8 @@ def get_overrides_for_course(course_id):
             # override for this user and block.
             continue
         seen.add(key)
+        if not _has_date(udate):
+            continue
 
         username = udate.user.username
         try:
@@ -528,7 +558,10 @@ def get_schedules_with_due_date(course_id, assignment_date):
     Returns:
         a QuerySet of Schedule objects for Users who have content due on the specified assignment_date
     """
-    user_ids = models.UserDate.objects.select_related('content_date', 'content_date__policy').annotate(
+    # A UserDate without a date is not an override: the learner is covered by the course dates below.
+    user_ids = models.UserDate.objects.select_related('content_date', 'content_date__policy').exclude(
+        abs_date__isnull=True, rel_date__isnull=True
+    ).annotate(
         computed_date=ExpressionWrapper(
             F('content_date__policy__abs_date') + F('rel_date'),
             output_field=DateTimeField()
@@ -718,7 +751,8 @@ def get_user_dates(course_id, user_id, block_types=None, block_keys=None, date_t
     dates, _ = _resolve_policy_dates(content_dates, schedule, end_datetime, cutoff_datetime)
 
     for content_date in content_dates:
-        if content_date.user_overrides:
+        # Without a date in the latest row, keep the policy date: it respects the course end and the cutoff.
+        if content_date.user_overrides and _has_date(content_date.user_overrides[0]):
             try:
                 actual_date = content_date.user_overrides[0].actual_date
             except models.MissingScheduleError:

@@ -127,6 +127,20 @@ class ApiTests(TestCase):
         assert schedules[0].enrollment.course_id == items[0][0].course_key
         assert schedules[0].enrollment.user.id == self.user.id
 
+    @patch('edx_when.api.Schedule', DummySchedule)
+    def test_get_schedules_with_due_date_ignores_user_dates_without_date(self):
+        """
+        A UserDate without a date in one course doesn't make the learner due in another course.
+        """
+        assignment_date = datetime(2019, 3, 22)
+        other_block = make_block_id(CourseLocator('testX', 'tt102', '2019'))
+        api.set_date_for_block(other_block.course_key, other_block, 'due', assignment_date)
+        api.set_date_for_block(other_block.course_key, other_block, 'due', None, user=self.user)
+
+        schedules = api.get_schedules_with_due_date(self.course.id, assignment_date.date())
+
+        assert not schedules
+
     def test_set_dates_for_course(self):
         items = make_items()
         api.set_dates_for_course(items[0][0].course_key, items)
@@ -1606,6 +1620,7 @@ class TestGetUserDatesRelativeDates(TestCase):
         relative_dates_patcher.start()
         self.addCleanup(relative_dates_patcher.stop)
         self.addCleanup(RequestCache.clear_all_namespaces)
+        self.addCleanup(TieredCache.dangerous_clear_all_tiers)
 
         self.due_block = make_block_id(self.course_key, block_type='sequential')
         self.end_block = make_block_id(self.course_key, block_type='course')
@@ -1677,6 +1692,40 @@ class TestGetUserDatesRelativeDates(TestCase):
 
         assert not result
 
+    def _assert_due_date(self, expected_date):
+        """Check the learner's due date in both APIs that resolve it."""
+        dates = api.get_dates_for_course(self.course_key, user=self.user, use_cached=False)
+        assert dates[(self.due_block, 'due')] == expected_date
+        assert api.get_user_dates(self.course_key, self.user.id)[(self.due_block, 'due')] == expected_date
+
+    def test_removed_override_is_capped_at_course_end(self):
+        """
+        After an override is removed, the relative due date is still capped at the course end.
+        """
+        self._make_relative_due(timedelta(days=100))
+        self._make_course_end(datetime(2023, 1, 20))
+        self._make_schedule(start_date=datetime(2023, 1, 1), created=datetime(2022, 1, 1))
+        api.set_date_for_block(self.course_key, self.due_block, 'due', datetime(2023, 5, 1), user=self.user)
+        self._assert_due_date(datetime(2023, 5, 1))
+
+        api.set_date_for_block(self.course_key, self.due_block, 'due', None, user=self.user)
+
+        self._assert_due_date(datetime(2023, 1, 20))
+
+    def test_removed_override_respects_course_cutoff(self):
+        """
+        After an override is removed, a learner who enrolled past the cutoff has no due date again.
+        """
+        self._make_relative_due(timedelta(days=10))
+        self._make_course_end(datetime(2023, 1, 20))
+        self._make_schedule(start_date=datetime(2023, 1, 1), created=datetime(2023, 1, 15))
+        api.set_date_for_block(self.course_key, self.due_block, 'due', datetime(2023, 1, 18), user=self.user)
+        self._assert_due_date(datetime(2023, 1, 18))
+
+        api.set_date_for_block(self.course_key, self.due_block, 'due', None, user=self.user)
+
+        self._assert_due_date(None)
+
 
 class TestOverrideDeduplication(TestCase):
     """
@@ -1724,3 +1773,20 @@ class TestOverrideDeduplication(TestCase):
     def test_get_overrides_for_user_keeps_latest_per_block(self):
         overrides = list(api.get_overrides_for_user(self.course_id, self.user))
         assert overrides == [{'location': self.block_key, 'actual_date': self.newer_date}]
+
+    def test_removed_override_is_not_listed(self):
+        """
+        A learner whose override was removed is not listed, while other learners' overrides are.
+        """
+        other_user = User.objects.create(username='extended-tester', email='extended@test.com')
+        api.set_date_for_block(self.course_id, self.block_key, 'due', self.newer_date, user=other_user)
+
+        api.set_date_for_block(self.course_id, self.block_key, 'due', None, user=self.user)
+
+        assert api.get_overrides_for_block(self.course_id, self.block_key) == [
+            (other_user.username, 'unknown', self.newer_date, other_user.email, self.block_key)
+        ]
+        assert api.get_overrides_for_course(self.course_id) == [
+            (other_user.username, 'unknown', other_user.email, self.block_key, self.newer_date)
+        ]
+        assert not list(api.get_overrides_for_user(self.course_id, self.user))
